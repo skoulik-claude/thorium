@@ -52,8 +52,12 @@ jobs:
           - Thorium's own patches, plus this repository's \`ci/patches/\`: the renderer's
             start-up code integrity also honours \`--allow-third-party-modules\`. Start
             Thorium with it if every tab stays blank (all renderers exiting \`0xC0000428\`).
-          - GN: Thorium's \`other/AVX2/win_AVX2_args.gn\`, with \`bundle_widevine_cdm = false\`
-            (Google's CDM may not be redistributed) and \`use_siso = false\`.
+          - Left out of Thorium: Widevine DRM, FTP, WebXR, RLZ, the search for Cast devices
+            on the local network, and the uBlock Origin it installs in new profiles.
+          - Downloads are marked as coming from the internet, as in Chromium, so Windows
+            may warn before opening them.
+          - The settings are in \`ci/stage.py\`, on top of Thorium's
+            \`other/AVX2/win_AVX2_args.gn\`.
           - The portable zip's \`THORIUM.BAT\` turns off profile encryption, as upstream's does;
             run \`BIN\\thorium.exe\` directly to keep it.
 

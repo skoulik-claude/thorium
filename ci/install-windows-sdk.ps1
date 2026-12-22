@@ -1,4 +1,4 @@
-# Installs Windows SDK 10.0.28000, which Chromium 158 pins
+# Installs Windows SDK 10.0.28000, which Chromium 159 pins
 # (build/vs_toolchain.py, SDK_VERSION); the runner image ships 10.0.26100.
 # Same installer and options as ungoogled-chromium-windows (BSD-3-Clause),
 # .github/actions/prepare/action.yml.

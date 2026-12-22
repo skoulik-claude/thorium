@@ -3,11 +3,11 @@
 
 Subcommands, run in this order across jobs:
 
-  prepare   fetch Chromium at Thorium's version, apply Thorium and our
-            patches, configure out/thorium (first stage only)
-  build     run Ninja until done or until a deadline; exit 124 when the
-            deadline stopped it, so the workflow saves the tree for the next
-            stage
+  prepare   fetch Chromium, apply Thorium and our changes to it, configure
+            out/thorium (first stage only)
+  build     bring a restored tree up to our current changes, then run Ninja
+            until done or until a deadline; exit 124 when the deadline stopped
+            it, so the workflow saves the tree for the next stage
   package   turn the mini installer into the release files
 """
 
@@ -34,13 +34,42 @@ SEVEN_ZIP = Path(r"C:\Program Files\7-Zip\7z.exe")
 
 DEPOT_TOOLS_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
 CHROMIUM_URL = "https://chromium.googlesource.com/chromium/src.git"
-BUILD_PHASES = (["thorium_all"], ["thorium_installer"])
+# The browser and its installer. Not thorium_all, which adds the developer tools
+# (Content Shell, ChromeDriver) that Thorium ships separately.
+BUILD_TARGET = "thorium_installer"
 DEADLINE_EXIT = 124
+
+# The Chromium tag to build, for the security fixes released since the one
+# Thorium's version.py names; a newer one there takes precedence.
+CHROMIUM_VERSION = "159.0.8154.113"
+
+# Thorium patches taken out again after its setup.py has applied them all.
+DROPPED_THORIUM_PATCHES = (
+    # Stops Windows marking downloads as coming from the internet, the mark
+    # SmartScreen and Office's Protected View act on.
+    "disable-download-quarantine.patch",
+    # Installs a bundled uBlock Origin in new profiles.
+    "preinstall-ublock-origin.patch",
+)
 
 # GN arguments changed from Thorium's AVX2 Windows set, and why.
 GN_OVERRIDES = {
-    # Google's Widevine CDM may not be redistributed; DRM is not needed.
+    # No Widevine DRM: neither Google's CDM in the package, which may not be
+    # redistributed, nor the code that downloads and loads it.
+    "enable_widevine": "false",
     "bundle_widevine_cdm": "false",
+    # Google's promotion tracking.
+    "enable_rlz": "false",
+    # The FTP client Thorium restores.
+    "disable_ftp_support": "true",
+    # The search for Cast devices on the local network. mDNS itself stays on
+    # (enable_mdns): WebRTC uses it to hide the local IP address from sites.
+    "enable_service_discovery": "false",
+    # WebXR headsets.
+    "enable_vr": "false",
+    "enable_openxr": "false",
+    # Chrome Remote Desktop, a separate program.
+    "enable_remoting": "false",
     # Ninja, not Siso: Ninja stops cleanly on Ctrl-Break, which the stage
     # deadline relies on.
     "use_siso": "false",
@@ -57,12 +86,16 @@ def run(command: list[str | Path], cwd: Path | None = None) -> None:
     subprocess.run([str(part) for part in command], cwd=cwd, check=True)
 
 
-def thorium_version() -> str:
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def chromium_version() -> str:
     text = (THORIUM / "version.py").read_text(encoding="utf-8")
     match = re.search(r'^THORIUM_VERSION = "([0-9.]+)"', text, re.MULTILINE)
     if not match:
         sys.exit("cannot read THORIUM_VERSION from version.py")
-    return match.group(1)
+    return max(CHROMIUM_VERSION, match.group(1), key=version_key)
 
 
 VS2026 = Path(r"C:\Program Files\Microsoft Visual Studio\18\Enterprise")
@@ -83,7 +116,8 @@ def gclient() -> list[str]:
     return ["cmd", "/c", str(DEPOT_TOOLS / "gclient.bat")]
 
 
-def write_args() -> None:
+def write_args() -> bool:
+    """Write out/thorium/args.gn; return whether that changed it."""
     lines = ARGS_SOURCE.read_text(encoding="utf-8").splitlines()
     seen = set()
     result = []
@@ -95,14 +129,65 @@ def write_args() -> None:
         result.append(line)
     result += [f"{name} = {value}" for name, value in GN_OVERRIDES.items()
                if name not in seen]
+    text = "\n".join(result) + "\n"
+    path = OUT / "args.gn"
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return False
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "args.gn").write_text("\n".join(result) + "\n", encoding="utf-8")
-    log("args.gn:\n" + "\n".join(result))
+    path.write_text(text, encoding="utf-8")
+    log("args.gn:\n" + text)
+    return True
+
+
+def git_apply(patch: Path, *options: str) -> subprocess.CompletedProcess:
+    # A restored tree has no .git, so nothing but this keeps the runner's
+    # core.autocrlf from giving the patched files CRLF endings.
+    return subprocess.run(
+        ["git", "-c", "core.autocrlf=false", "apply", *options, str(patch)],
+        cwd=SRC, capture_output=True, text=True, encoding="utf-8",
+        errors="replace")
+
+
+def ensure_patch(patch: Path, *, applied: bool) -> None:
+    """Apply a patch to the tree, or take it out, unless that is done already."""
+    there = [] if applied else ["--reverse"]
+    back = ["--reverse"] if applied else []
+    state = "applied" if applied else "taken out"
+    attempt = git_apply(patch, "--check", *there)
+    if attempt.returncode == 0:
+        git_apply(patch, *there).check_returncode()
+        log(f"{patch.name}: {state}")
+    elif git_apply(patch, "--check", *back).returncode == 0:
+        log(f"{patch.name}: already {state}")
+    else:
+        sys.exit(f"{patch.name} cannot be {state}:\n{attempt.stderr}")
+
+
+def apply_our_changes() -> None:
+    """Bring the tree to this commit's changes to Thorium, and configure it.
+
+    Before every build, not only in prepare, so that a run resuming an older
+    run's tree picks up a patch, a dropped patch or a GN argument added since.
+    It does not notice one removed since, nor a change to Thorium itself: those
+    need a fresh run.
+    """
+    fields = dict(line.split("=", 1) for line in
+                  (SRC / "chrome" / "VERSION").read_text().split())
+    tree = ".".join(fields[name] for name in ("MAJOR", "MINOR", "BUILD", "PATCH"))
+    if tree != chromium_version():
+        sys.exit(f"the tree is Chromium {tree}, not {chromium_version()}: "
+                 "start a fresh run")
+    for name in DROPPED_THORIUM_PATCHES:
+        ensure_patch(THORIUM / "other" / name, applied=False)
+    for patch in sorted(PATCHES.glob("*.patch")):
+        ensure_patch(patch, applied=True)
+    if write_args() or not (OUT / "build.ninja").exists():
+        run([SRC / "buildtools" / "win" / "gn.exe", "gen", OUT], cwd=SRC)
 
 
 def prepare(_: argparse.Namespace) -> None:
-    version = thorium_version()
-    log(f"Thorium {version}")
+    version = chromium_version()
+    log(f"Chromium {version}")
     WORK.mkdir(parents=True, exist_ok=True)
     run(["git", "clone", "--depth=1", DEPOT_TOOLS_URL, DEPOT_TOOLS])
     build_environment(update_depot_tools=True)
@@ -121,18 +206,14 @@ def prepare(_: argparse.Namespace) -> None:
         'target_os = ["win"]\n',
         encoding="utf-8",
     )
-    # Shallow, at the tag Thorium is based on: version.py needs full history
-    # to check out a tag, which a CI disk cannot hold.
+    # Shallow, since a CI disk cannot hold the full history.
     run(gclient() + ["sync", "--revision", f"src@refs/tags/{version}",
                      "--no-history", "--shallow", "--nohooks", "--jobs=8"],
         cwd=WORK)
     run(gclient() + ["runhooks"], cwd=WORK)
     run([sys.executable, THORIUM / "setup.py", "--avx2",
          f"--chromium-src={SRC}", f"--thorium-root={THORIUM}"], cwd=THORIUM)
-    for patch in sorted(PATCHES.glob("*.patch")):
-        run(["git", "apply", "--verbose", patch], cwd=SRC)
-    write_args()
-    run([SRC / "buildtools" / "win" / "gn.exe", "gen", OUT], cwd=SRC)
+    apply_our_changes()
     disk_report()
 
 
@@ -146,38 +227,36 @@ def disk_report() -> None:
 
 def build(args: argparse.Namespace) -> int:
     build_environment()
+    apply_our_changes()
     ninja = SRC / "third_party" / "ninja" / "ninja.exe"
     environment = dict(os.environ, NINJA_STATUS="[%f/%t %es] ")
-    for targets in BUILD_PHASES:
-        remaining = args.deadline - time.time()
-        if remaining < 60:
-            log("deadline reached before the next phase")
-            return DEADLINE_EXIT
-        command = [str(ninja), "-C", str(OUT), "-j", str(args.jobs), *targets]
-        log(f"{subprocess.list2cmdline(command)} "
-            f"(up to {remaining / 60:.0f} min)")
-        process = subprocess.Popen(
-            command, cwd=SRC, env=environment,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    remaining = args.deadline - time.time()
+    if remaining < 60:
+        log("deadline reached before the build started")
+        return DEADLINE_EXIT
+    command = [str(ninja), "-C", str(OUT), "-j", str(args.jobs), BUILD_TARGET]
+    log(f"{subprocess.list2cmdline(command)} (up to {remaining / 60:.0f} min)")
+    process = subprocess.Popen(
+        command, cwd=SRC, env=environment,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    try:
+        returncode = process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        # Ctrl-Break makes Ninja stop its jobs and delete their partial
+        # outputs, so the next stage resumes from a consistent tree.
+        log("deadline: sending Ctrl-Break to Ninja")
+        process.send_signal(signal.CTRL_BREAK_EVENT)
         try:
-            returncode = process.wait(timeout=remaining)
+            process.wait(timeout=180)
         except subprocess.TimeoutExpired:
-            # Ctrl-Break makes Ninja stop its jobs and delete their partial
-            # outputs, so the next stage resumes from a consistent tree.
-            log("deadline: sending Ctrl-Break to Ninja")
-            process.send_signal(signal.CTRL_BREAK_EVENT)
-            try:
-                process.wait(timeout=180)
-            except subprocess.TimeoutExpired:
-                log("Ninja did not stop; killing it")
-                subprocess.run(["taskkill", "/T", "/F", "/PID",
-                                str(process.pid)])
-                process.wait()
-            disk_report()
-            return DEADLINE_EXIT
-        if returncode != 0:
-            log(f"Ninja failed with exit code {returncode}")
-            return returncode
+            log("Ninja did not stop; killing it")
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)])
+            process.wait()
+        disk_report()
+        return DEADLINE_EXIT
+    if returncode != 0:
+        log(f"Ninja failed with exit code {returncode}")
+        return returncode
     disk_report()
     return 0
 
@@ -191,7 +270,7 @@ def sha256(path: Path) -> str:
 
 
 def package(_: argparse.Namespace) -> None:
-    version = thorium_version()
+    version = chromium_version()
     installers = sorted(OUT.glob("*mini_installer*.exe"))
     if len(installers) != 1:
         sys.exit(f"expected one mini installer in {OUT}, found {installers}")
