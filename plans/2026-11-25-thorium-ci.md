@@ -50,7 +50,10 @@ time. We copy that pattern.
 2. **Build** (every stage): Ninja until done or until 280 minutes into the job, then
    Ctrl-Break — Ninja stops its jobs and deletes their partial outputs — and the tree
    (`src`, depot_tools, without `.git`) goes into a 7z archive, which keeps the 100 ns file
-   times Ninja's checks need, uploaded for the next stage. The last stage saves its finished
+   times Ninja's checks need, uploaded for the next stage. After a compile error Ninja still
+   builds everything that does not depend on it (`-k 0`), and the tree of a failed build is saved
+   too, so that one run shows every error and the fixed run resumes with little left to do. The
+   last stage saves its finished
    tree as well, and every saved tree is kept 21 days, so that a problem found in the first
    weeks of use is fixed by resuming rather than by a full rebuild; `ci-keep-state.yml`
    copies an older run's tree to keep it longer, since GitHub cannot extend an
@@ -110,6 +113,8 @@ On top of Thorium's `other/AVX2/win_AVX2_args.gn`, in `ci/stage.py`:
 
 - `enable_widevine = false`, `bundle_widevine_cdm = false`: **no DRM**. Leaving out only the bundled
   CDM, whose licence forbids redistribution, is not enough: the browser then downloads its own.
+- `enable_cdm_storage_id = false`: the device ID handed to DRM modules. Thorium turns it on; on
+  Windows it does not compile without RLZ.
 - `enable_rlz = false`: Google's promotion tracking.
 - `disable_ftp_support = true`: the FTP client Thorium restores. The Windows build of Thorium has not
   been compiled this way before; the fallback is to leave FTP in and set `#enable-ftp` to Disabled.

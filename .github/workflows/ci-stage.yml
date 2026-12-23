@@ -108,7 +108,11 @@ jobs:
       # The tree is saved after the last stage too, so a later run can resume
       # from the finished build (resume-run) for a fix on the same version.
       # There, a failed save must not cost the release that is already built.
+      # And it is saved when the build fails, so that fixing a compile error
+      # does not cost the hours of work done around it.
       - name: Save the tree
+        id: save
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         continue-on-error: ${{ steps.build.outputs.finished == 'true' }}
         shell: pwsh
         run: |
@@ -126,6 +130,7 @@ jobs:
           exit 0  # GitHub's pwsh wrapper would otherwise exit with 7z's code
 
       - name: Upload the saved tree
+        if: ${{ !cancelled() && steps.save.outcome == 'success' }}
         continue-on-error: ${{ steps.build.outputs.finished == 'true' }}
         uses: actions/upload-artifact@v4
         with:

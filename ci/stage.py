@@ -58,6 +58,9 @@ GN_OVERRIDES = {
     # redistributed, nor the code that downloads and loads it.
     "enable_widevine": "false",
     "bundle_widevine_cdm": "false",
+    # The device ID handed to DRM modules; on Windows it does not compile
+    # without RLZ, which is off below.
+    "enable_cdm_storage_id": "false",
     # Google's promotion tracking.
     "enable_rlz": "false",
     # The FTP client Thorium restores.
@@ -234,7 +237,10 @@ def build(args: argparse.Namespace) -> int:
     if remaining < 60:
         log("deadline reached before the build started")
         return DEADLINE_EXIT
-    command = [str(ninja), "-C", str(OUT), "-j", str(args.jobs), BUILD_TARGET]
+    # -k 0: after an error, build everything that does not depend on it, so that
+    # one run shows every error and a fixed run has little left to do.
+    command = [str(ninja), "-C", str(OUT), "-j", str(args.jobs), "-k", "0",
+               BUILD_TARGET]
     log(f"{subprocess.list2cmdline(command)} (up to {remaining / 60:.0f} min)")
     process = subprocess.Popen(
         command, cwd=SRC, env=environment,
