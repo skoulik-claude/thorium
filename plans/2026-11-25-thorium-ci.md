@@ -54,7 +54,9 @@ time. We copy that pattern.
    tree as well, and every saved tree is kept 21 days, so that a problem found in the first
    weeks of use is fixed by resuming rather than by a full rebuild; `ci-keep-state.yml`
    copies an older run's tree to keep it longer, since GitHub cannot extend an
-   artifact's retention. Every stage
+   artifact's retention. Trees and release files are downloaded by `ci/fetch_artifact.py`,
+   which checks the SHA-256 GitHub holds for them and tries three times:
+   `actions/download-artifact` can stop partway and still report success. Every stage
    uses the same absolute path, `D:\b` — the runner's 150 GB temporary disk, since `C:` has
    only about 30 GB free (measured 2026-11-25). Twelve stages at most; a run can resume another
    run's saved tree (`resume-run`), for fixing a failure without starting over. Before building,

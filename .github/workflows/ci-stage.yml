@@ -63,12 +63,11 @@ jobs:
 
       - name: Download the saved tree
         if: inputs.stage > 1 || inputs.resume-run != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: build-state
-          path: D:\b-state
-          run-id: ${{ inputs.resume-run || github.run_id }}
-          github-token: ${{ github.token }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.resume-run || github.run_id }}
+        run: python ci\fetch_artifact.py build-state --run-id $env:RUN_ID --output D:\b-state
 
       - name: Restore the saved tree
         if: inputs.stage > 1 || inputs.resume-run != ''
